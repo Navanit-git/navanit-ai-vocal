@@ -16,7 +16,6 @@
       #row{display:flex;gap:9px;align-items:center}
       #status{flex:1;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums}
       #stop{background:#adf2d3;color:#083b31;height:34px;padding:0 13px}
-      #cancel{background:#ffffff1a;width:34px;height:34px;font-size:19px}
       #bars{display:flex;align-items:center;gap:3px;height:25px}
       i{border-radius:5px;background:#78e9ba;width:3px;height:4px;transition:height .09s}
       #preview{color:#ecfcf6;white-space:pre-wrap;overflow-wrap:anywhere;max-height:105px;overflow:auto;margin-top:9px;user-select:text}
@@ -28,13 +27,12 @@
     <section hidden>
       <div id="row"><div id="bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
       <span id="status" role="status"></span>
-      <button id="stop">Stop</button>
-      <button id="cancel" title="Cancel (Esc)" aria-label="Cancel dictation">×</button></div>
+      <button id="stop">Stop</button></div>
       <div id="preview"></div>
     </section>`;
   const $=q=>root.querySelector(q);
   const mic=$('#mic'), bar=$('section'), status=$('#status'), preview=$('#preview'),
-    stop=$('#stop'), cancel=$('#cancel'), bars=[...root.querySelectorAll('i')];
+    stop=$('#stop'), bars=[...root.querySelectorAll('i')];
   let field, session, enabled=false, timer, hide, frame, fallback='';
   const standard=el=>el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement;
   function eligible(el){
@@ -68,42 +66,83 @@
   }
   const layout=()=>{if(field&&!frame)frame=requestAnimationFrame(place);};
   const observer=new ResizeObserver(layout);
+
   function refresh(){
     if(session||!bar.hidden) return;
     field=enabled?focused():null;
     observer.disconnect();
     if(!field){host.remove();return;}
-    if(!host.isConnected) document.documentElement.append(host);
+    // Modal dialogs sit in the browser's top layer, above elements on the page.
+    // Mount inside the active dialog so the controls stay visible and interactive.
+    let node=field, dialog=null;
+    while(node){
+      dialog=node.closest?.('dialog:modal');
+      if(dialog) break;
+      node=node.getRootNode?.().host;
+    }
+    const container=dialog || document.documentElement;
+    if(host.parentNode!==container) container.append(host);
     observer.observe(field);
     observer.observe(bar);
     place();
   }
   function capture(el){
-    if(standard(el)) return {value:el.value,a:el.selectionStart,b:el.selectionEnd};
-    const sel=getSelection();
-    if(!sel.rangeCount||!el.contains(sel.getRangeAt(0).commonAncestorContainer)) return;
-    return {range:sel.getRangeAt(0).cloneRange(),value:el.textContent};
-  }
-  function insert(s,text){
-    const el=s.el, mark=s.mark;
-    if(!eligible(el)||focused()!==el||document.hidden||!document.hasFocus()) return false;
     if(standard(el)){
-      if(el.value!==mark.value||el.selectionStart!==mark.a||el.selectionEnd!==mark.b) return false;
-      const value=mark.value.slice(0,mark.a)+text+mark.value.slice(mark.b);
-      if(el.maxLength>=0 && value.length>el.maxLength) return false;
-      // Native replacement retains browser undo on supported inputs.
-      if(document.execCommand('insertText',false,text)) return el.value===value;
-      if(el.value!==mark.value) return false;
-      el.setRangeText(text,mark.a,mark.b,'end');
-      el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));
-      return el.value===value;
+      const a=el.selectionStart,b=el.selectionEnd;
+      return {value:el.value,a,b,selected:el.value.slice(a,b)};
     }
     const sel=getSelection();
-    if(el.textContent!==mark.value||!sel.rangeCount||!el.contains(mark.range.commonAncestorContainer)) return false;
-    const live=sel.getRangeAt(0);
-    if(live.compareBoundaryPoints(Range.START_TO_START,mark.range) ||
-       live.compareBoundaryPoints(Range.END_TO_END,mark.range)) return false;
-    return document.execCommand('insertText',false,text);
+    if(!sel.rangeCount||!el.contains(sel.getRangeAt(0).commonAncestorContainer)) return;
+    const range=sel.getRangeAt(0).cloneRange(), before=range.cloneRange();
+    before.selectNodeContents(el);
+    before.setEnd(range.startContainer,range.startOffset);
+    const value=el.textContent, start=before.toString().length, selected=range.toString();
+    return {range,value,start,selected,head:value.slice(0,start),tail:value.slice(start+selected.length)};
+  }
+  // Rich editors may rebuild text nodes, so find our text again by character offset.
+  function textRange(el,from,to){
+    const range=document.createRange(), walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);
+    let pos=0, started=false;
+    for(let node=walker.nextNode();node;node=walker.nextNode()){
+      const end=pos+node.length;
+      if(!started&&from<end){range.setStart(node,from-pos);started=true;}
+      if(started&&to<=end){range.setEnd(node,to-pos);return range;}
+      pos=end;
+    }
+  }
+  const plain=text=>text.replace(/\u00a0/g,' ');
+  // Replaces what this session has typed so far (or the original selection) with text.
+  // Returns false, leaving the field alone, if someone else has changed it.
+  function write(s,text){
+    const el=s.el, mark=s.mark, first=s.written===null;
+    if(!eligible(el)||focused()!==el||document.hidden||!document.hasFocus()) return false;
+    if(standard(el)){
+      const wrap=middle=>mark.value.slice(0,mark.a)+middle+mark.value.slice(mark.b);
+      const current=first?mark.value:wrap(s.written), value=wrap(text);
+      const end=first?mark.b:mark.a+s.written.length;
+      if(el.value!==current) return false;
+      if(el.maxLength>=0 && value.length>el.maxLength) return false;
+      el.setSelectionRange(mark.a,end);
+      // Native replacement retains browser undo on supported inputs.
+      if(!(text?document.execCommand('insertText',false,text):document.execCommand('delete'))){
+        if(el.value!==current) return false;
+        el.setRangeText(text,mark.a,end,'end');
+        el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));
+      }
+      if(el.value!==value) return false;
+    } else {
+      const current=first?mark.value:mark.head+s.written+mark.tail;
+      if(plain(el.textContent)!==plain(current)) return false;
+      const range=first?mark.range:textRange(el,mark.start,mark.start+s.written.length);
+      if(!range||!el.contains(range.commonAncestorContainer)) return false;
+      const sel=getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      if(!(text?document.execCommand('insertText',false,text):document.execCommand('delete'))) return false;
+      if(plain(el.textContent)!==plain(mark.head+text+mark.tail)) return false;
+    }
+    s.written=text;
+    return true;
   }
   function close(){
     clearTimeout(hide);
@@ -132,8 +171,17 @@
     return chrome.runtime.sendMessage({target:'router',kind,id:s.id});
   }
   function abort(){
-    if(session) send('cancel',session).catch(()=>{});
+    if(session){
+      send('cancel',session).catch(()=>{});
+    }
     close();
+  }
+  // Esc undoes the dictated text. Other interruptions keep it.
+  function discard(){
+    if(session&&session.written!==null){
+      try{write(session,session.mark.selected);}catch{}
+    }
+    abort();
   }
   async function begin(){
     if(!enabled||session||!bar.hidden||document.hidden) return;
@@ -141,7 +189,8 @@
     if(!field) return;
     const mark=capture(field);
     if(!mark) return message('Place the cursor in the editor first.');
-    const s=session={el:field,mark,id:crypto.getRandomValues(new Uint32Array(4)).join('-'),seen:Date.now()};
+    const s=session={el:field,mark,written:null,live:true,
+      id:crypto.getRandomValues(new Uint32Array(4)).join('-'),seen:Date.now()};
     mic.hidden=true;
     bar.hidden=false;
     status.textContent='Preparing…';
@@ -152,7 +201,8 @@
     bars.forEach(b=>b.style.height='4px');
     place();
     timer=setInterval(()=>{
-      if(!eligible(s.el) || Date.now()-s.seen>12000 || !host.isConnected) return abort();
+      const stale=Date.now()-s.seen>12000;
+      if(!eligible(s.el) || stale || !host.isConnected) return abort();
       if(s.started&&!s.finishing){
         const t=Math.floor((Date.now()-s.started)/1000);
         status.textContent='Listening '+Math.floor(t/60)+':'+String(t%60).padStart(2,'0');
@@ -161,8 +211,10 @@
     try {
       const r=await send('start',s);
       if(session!==s) {if(r?.ok) send('cancel',s).catch(()=>{});return;}
-      if(!r?.ok) message(r?.error||'Try reopening nAvanIt AI Vocal.');
-    }catch{if(session===s) message('Reload this page and try again.');}
+      if(!r?.ok) message(r?.error||'Could not start local recognition.');
+    }catch{
+      if(session===s) message('Could not start. Reload this page and try again.');
+    }
   }
   async function finish(){
     if(fallback){
@@ -174,7 +226,8 @@
     session.finishing=true;
     stop.disabled=true;
     status.textContent='Finishing…';
-    try {await send('stop',session);} catch{abort();}
+    try {await send('stop',session);}
+    catch{abort();}
   }
   chrome.runtime.onMessage.addListener((m,_,reply)=>{
     if(m.kind==='toggle'){
@@ -186,36 +239,44 @@
     reply({alive:true});
     switch(m.kind){
       case 'listening': session.started=Date.now();stop.disabled=false;status.textContent='Listening 0:00';break;
-      case 'preview': preview.textContent=m.text;preview.scrollTop=preview.scrollHeight;break;
+      case 'preview': {
+        const s=session;
+        if(s.live){try{s.live=write(s,m.text);}catch{s.live=false;}}
+        // The separate preview appears only if the field cannot be typed into.
+        if(!s.live){preview.textContent=m.text;preview.scrollTop=preview.scrollHeight;}
+        place();
+        break;
+      }
       case 'meter': bars.forEach((b,i)=>b.style.height=(4+[10,16,22,14,9][i]*m.level)+'px');break;
       case 'finishing': session.finishing=true;stop.disabled=true;status.textContent='Finishing…';break;
+      case 'auto-stop': finish();break;
       case 'cancelled': close();break;
       case 'error': message(m.text);break;
       case 'final': {
         const s=session;
-        if(!m.text.trim()) return message('No speech detected.');
+        if(!m.text.trim()) return s.written===null?message('No speech detected.'):close();
         let ok=false;
-        try{ok=insert(s,m.text);}catch{}
+        if(s.live){try{ok=write(s,m.text);}catch{}}
         if(ok) close(); else message('Copy your dictation',m.text);
         break;
       }
     }
   });
-  for(const [button,fn] of [[mic,begin],[stop,finish],[cancel,abort]]){
+  for(const [button,fn] of [[mic,begin],[stop,finish]]){
     button.onmousedown=e=>e.preventDefault();
     button.onclick=e=>{if(e.isTrusted) fn();};
   }
   document.addEventListener('focusin',()=>{if(!session) refresh();},true);
   document.addEventListener('focusout',()=>setTimeout(refresh,0),true);
   document.addEventListener('keydown',e=>{
-    if(e.isTrusted && e.key==='Escape'&&!bar.hidden){e.preventDefault();e.stopPropagation();abort();}
+    if(e.isTrusted && e.key==='Escape'&&!bar.hidden){e.preventDefault();e.stopPropagation();discard();}
   },true);
   window.addEventListener('blur',()=>{if(session) abort();});
   document.addEventListener('visibilitychange',()=>{if(document.hidden) abort();});
   window.addEventListener('pagehide',abort);
   window.addEventListener('resize',layout);
   document.addEventListener('scroll',layout,true);
-  chrome.storage.local.get({enabled:false}).then(p=>{enabled=p.enabled;refresh();});
+  chrome.storage.local.get({enabled:true}).then(p=>{enabled=p.enabled;refresh();});
   chrome.storage.onChanged.addListener((changes,area)=>{
     if(area==='local' && changes.enabled){
       enabled=changes.enabled.newValue;

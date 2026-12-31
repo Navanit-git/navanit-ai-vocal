@@ -1,60 +1,45 @@
-class PCMCaptureProcessor extends AudioWorkletProcessor {
+class CaptureProcessor extends AudioWorkletProcessor {
     constructor() {
         super();
-        // 100 milliseconds of audio
-        this.chunkSize = Math.round(sampleRate * 0.1);
-        this.buffer = new Float32Array(this.chunkSize);
-        this.offset = 0;
-        this.finished = false;
-
-        // Receive commands from the main thread
-        this.port.onmessage = (event) => {
-            if (event.data === "stop") {
-                this.flush();
-                this.finished = true;
-                this.port.postMessage({
-                    type: "stopped"
-                });
-            }
-        };
-    }
-
-    flush() {
-        if (this.offset === 0) {
-            return;
-        }
-        const chunk = this.buffer.slice(0, this.offset);
-        this.port.postMessage(
-            {
-                type: "pcm",
-                samples: chunk
-            },
-            [chunk.buffer]
-        );
+        this.frameSize = 1024;
+        this.frame = new Float32Array(this.frameSize);
         this.offset = 0;
     }
 
-    process(inputs) {
-        if (this.finished) {
-            return false;
+    process(inputs, outputs) {
+        for (const channel of outputs[0] || []) {
+            channel.fill(0);
         }
-        const input = inputs[0];
-        if (!input || input.length === 0) {
-            return true;
-        }
-        const channel = input[0];
-        for (let i = 0; i < channel.length; i++) {
-            this.buffer[this.offset] = channel[i];
-            this.offset++;
-            if (this.offset === this.chunkSize) {
-                this.flush();
+
+        const input = inputs[0]?.[0];
+        if (input) {
+            let sourceOffset = 0;
+            while (sourceOffset < input.length) {
+                const count = Math.min(
+                    this.frameSize - this.offset,
+                    input.length - sourceOffset
+                );
+                this.frame.set(
+                    input.subarray(sourceOffset, sourceOffset + count),
+                    this.offset
+                );
+                sourceOffset += count;
+                this.offset += count;
+
+                if (this.offset === this.frameSize) {
+                    const completedFrame = this.frame;
+                    this.frame = new Float32Array(this.frameSize);
+                    this.offset = 0;
+                    this.port.postMessage(
+                        completedFrame,
+                        [completedFrame.buffer]
+                    );
+                }
             }
         }
+
         return true;
     }
 }
 
-registerProcessor(
-    "pcm-capture",
-    PCMCaptureProcessor
-);
+registerProcessor("capture-processor", CaptureProcessor);
