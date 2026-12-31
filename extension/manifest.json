@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "nAvanIt AI Vocal",
+  "description": "Dictate English into supported text fields. Preview live speech and insert at the cursor. Recognition runs on your device.",
+  "version": "1.0.0",
+  "minimum_chrome_version": "116",
+  "permissions": ["offscreen", "storage"],
+  "action": {"default_title": "nAvanIt AI Vocal settings"},
+  "options_page": "settings.html",
+  "icons": {"16":"icons/16.png","32":"icons/32.png","48":"icons/48.png","128":"icons/128.png"},
+  "background": {"service_worker":"background.js"},
+  "commands":{"dictate":{"suggested_key":{"default":"Ctrl+Shift+Y","mac":"Command+Shift+Y"},"description":"Start or finish voice typing"}},
+  "content_scripts":[{
+    "matches":["https://*/*","http://*/*"],
+    "js":["content/dictate.js"],
+    "run_at":"document_idle"
+  }],
+  "content_security_policy":{"extension_pages":"script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; connect-src 'self'"}
+}
