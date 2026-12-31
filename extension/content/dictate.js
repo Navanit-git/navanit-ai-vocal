@@ -33,7 +33,7 @@
   const $=q=>root.querySelector(q);
   const mic=$('#mic'), bar=$('section'), status=$('#status'), preview=$('#preview'),
     stop=$('#stop'), bars=[...root.querySelectorAll('i')];
-  let field, session, enabled=false, timer, hide, frame, fallback='';
+  let field, session, enabled=false, timer, hide, frame, fallback='', savedSelection=null, permissionResume=null;
   const standard=el=>el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement;
   function eligible(el){
     if(!el || !el.isConnected || el.closest('[inert],[aria-disabled=true],[aria-readonly=true],[aria-hidden=true]')) return false;
@@ -69,7 +69,9 @@
 
   function refresh(){
     if(session||!bar.hidden) return;
-    field=enabled?focused():null;
+    const next=enabled?focused():null;
+    if(next!==field) savedSelection=null;
+    field=next;
     observer.disconnect();
     if(!field){host.remove();return;}
     // Modal dialogs sit in the browser's top layer, above elements on the page.
@@ -86,14 +88,25 @@
     observer.observe(bar);
     place();
   }
+  const selectionFor=el=>el.getRootNode().getSelection?.() || el.ownerDocument.getSelection();
   function capture(el){
     if(standard(el)){
       const a=el.selectionStart,b=el.selectionEnd;
       return {value:el.value,a,b,selected:el.value.slice(a,b)};
     }
-    const sel=getSelection();
-    if(!sel.rangeCount||!el.contains(sel.getRangeAt(0).commonAncestorContainer)) return;
-    const range=sel.getRangeAt(0).cloneRange(), before=range.cloneRange();
+    const sel=selectionFor(el);
+    let range=sel.rangeCount && el.contains(sel.getRangeAt(0).commonAncestorContainer)
+      ? sel.getRangeAt(0).cloneRange() : null;
+    if(!range && savedSelection?.el===el && savedSelection.value===el.textContent &&
+       el.contains(savedSelection.range.commonAncestorContainer)) range=savedSelection.range.cloneRange();
+    // An empty editor has only one safe insertion position.
+    if(!range && !el.textContent){
+      range=document.createRange();
+      range.selectNodeContents(el);
+      range.collapse(true);
+    }
+    if(!range) return;
+    const before=range.cloneRange();
     before.selectNodeContents(el);
     before.setEnd(range.startContainer,range.startOffset);
     const value=el.textContent, start=before.toString().length, selected=range.toString();
@@ -135,7 +148,7 @@
       if(plain(el.textContent)!==plain(current)) return false;
       const range=first?mark.range:textRange(el,mark.start,mark.start+s.written.length);
       if(!range||!el.contains(range.commonAncestorContainer)) return false;
-      const sel=getSelection();
+      const sel=selectionFor(el);
       sel.removeAllRanges();
       sel.addRange(range);
       if(!(text?document.execCommand('insertText',false,text):document.execCommand('delete'))) return false;
@@ -211,7 +224,7 @@
     try {
       const r=await send('start',s);
       if(session!==s) {if(r?.ok) send('cancel',s).catch(()=>{});return;}
-      if(!r?.ok) message(r?.error||'Could not start local recognition.');
+      if(!r?.ok && !r?.needsPermission) message(r?.error||'Could not start local recognition.');
     }catch{
       if(session===s) message('Could not start. Reload this page and try again.');
     }
@@ -234,7 +247,18 @@
       if(session) finish(); else begin();
       reply({ok:true});return;
     }
+    if(m.kind==='permission-granted'){
+      if(permissionResume?.id===m.id){
+        permissionResume.granted=true;
+        resumeAfterPermission();
+      }
+      reply({alive:true});return;
+    }
     if(!session||m.id!==session.id){reply({alive:false});return;}
+    if(m.kind==='permission-pending'){
+      permissionResume={id:session.id,el:session.el,mark:session.mark,granted:false};
+      reply({alive:true});return;
+    }
     session.seen=Date.now();
     reply({alive:true});
     switch(m.kind){
@@ -266,11 +290,37 @@
     button.onmousedown=e=>e.preventDefault();
     button.onclick=e=>{if(e.isTrusted) fn();};
   }
-  document.addEventListener('focusin',()=>{if(!session) refresh();},true);
+  document.addEventListener('selectionchange',()=>{
+    if(session) return;
+    const el=focused(), sel=el && selectionFor(el);
+    if(el && !standard(el) && sel?.rangeCount && el.contains(sel.getRangeAt(0).commonAncestorContainer))
+      savedSelection={el,value:el.textContent,range:sel.getRangeAt(0).cloneRange()};
+  });
+  document.addEventListener('focusin',()=>{if(!session) {refresh();requestAnimationFrame(refresh);}},true);
+  document.addEventListener('pointerup',()=>{if(!session) requestAnimationFrame(refresh);},true);
   document.addEventListener('focusout',()=>setTimeout(refresh,0),true);
   document.addEventListener('keydown',e=>{
     if(e.isTrusted && e.key==='Escape'&&!bar.hidden){e.preventDefault();e.stopPropagation();discard();}
   },true);
+  function resumeAfterPermission(){
+    const pending=permissionResume;
+    if(!pending?.granted || document.hidden || !document.hasFocus()) return;
+    permissionResume=null;
+    const el=pending.el, mark=pending.mark;
+    if(!eligible(el) || focused()!==el) return;
+    if(standard(el)){
+      if(el.value!==mark.value || el.selectionStart!==mark.a || el.selectionEnd!==mark.b) return;
+    }else{
+      const sel=selectionFor(el);
+      if(el.textContent!==mark.value || !sel?.rangeCount ||
+         !el.contains(sel.getRangeAt(0).commonAncestorContainer) ||
+         sel.getRangeAt(0).compareBoundaryPoints(Range.START_TO_START,mark.range) ||
+         sel.getRangeAt(0).compareBoundaryPoints(Range.END_TO_END,mark.range)) return;
+    }
+    if(session) close();
+    begin();
+  }
+  window.addEventListener('focus',resumeAfterPermission);
   window.addEventListener('blur',()=>{if(session) abort();});
   document.addEventListener('visibilitychange',()=>{if(document.hidden) abort();});
   window.addEventListener('pagehide',abort);

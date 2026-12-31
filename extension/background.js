@@ -37,11 +37,13 @@ async function route(m,sender) {
     await getEngine();
     const result = await engine({kind:'start',owner,auto:prefs.auto});
     if (result?.needsPermission) {
+      await chrome.storage.session.set({permissionRequest:{owner,windowId:sender.tab.windowId}});
+      await chrome.tabs.sendMessage(owner.tab,{kind:'permission-pending',id:owner.id},{documentId:owner.doc});
       await chrome.windows.create({
         url: chrome.runtime.getURL('permission.html'),
         type: 'popup', width: 520, height: 520, focused: true
       });
-      return {error:'Allow the microphone in the setup window, then try again.'};
+      return {needsPermission:true};
     }
     return result;
   }
@@ -50,6 +52,18 @@ async function route(m,sender) {
   return engine({kind:m.kind,owner});
 }
 chrome.runtime.onMessage.addListener((m,sender,reply) => {
+  if (m.target === 'permission-result' && sender.url === chrome.runtime.getURL('permission.html')) {
+    (async()=>{
+      const {permissionRequest} = await chrome.storage.session.get('permissionRequest');
+      await chrome.storage.session.remove('permissionRequest');
+      if (!permissionRequest) return;
+      const {owner,windowId} = permissionRequest;
+      if(sender.tab?.windowId) await chrome.windows.remove(sender.tab.windowId);
+      await chrome.windows.update(windowId,{focused:true});
+      await chrome.tabs.sendMessage(owner.tab,{kind:'permission-granted',id:owner.id},{documentId:owner.doc});
+    })().then(()=>reply({ok:true}),()=>reply({ok:false}));
+    return true;
+  }
   if (m.target !== 'router') return;
   route(m,sender).then(reply,err=>reply({error:err.message}));
   return true;
