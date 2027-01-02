@@ -36,7 +36,11 @@
   let field, session, enabled=false, timer, hide, frame, fallback='', savedSelection=null, permissionResume=null;
   const standard=el=>el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement;
   function eligible(el){
-    if(!el || !el.isConnected || el.closest('[inert],[aria-disabled=true],[aria-readonly=true],[aria-hidden=true]')) return false;
+    if(!el || !el.isConnected) return false;
+    // closest() stops at a shadow root, so check each shadow host too.
+    for(let node=el;node;node=node.getRootNode().host){
+      if(node.closest('[inert],[aria-disabled=true],[aria-readonly=true],[aria-hidden=true]')) return false;
+    }
     if(standard(el)){
       if(el.inputMode==='numeric'||el.inputMode==='decimal') return false;
       if(el.readOnly||el.matches(':disabled')||!['text','search','textarea'].includes(el.type)) return false;
@@ -45,9 +49,16 @@
     if(/password|passcode|one-time-code|\botp\b|\bcvv\b|\bcvc\b|cc-|credit.?card|card.?number|security.?code|secret|api.?key|\bpin\b/i.test(hints)) return false;
     return getComputedStyle(el).webkitTextSecurity==='none' || !getComputedStyle(el).webkitTextSecurity;
   }
-  function focused(){
+  function activeElement(){
     let el=document.activeElement;
     while(el?.shadowRoot?.activeElement) el=el.shadowRoot.activeElement;
+    return el;
+  }
+  const inFrame=window!==window.top;
+  function focused(){
+    // An inactive TinyMCE frame still reports its editable body as activeElement.
+    if(inFrame && !document.hasFocus()) return null;
+    const el=activeElement();
     return eligible(el)?el:null;
   }
   function place(){
@@ -73,7 +84,7 @@
     if(next!==field) savedSelection=null;
     field=next;
     observer.disconnect();
-    if(!field){host.remove();return;}
+    if(!field || !document.documentElement){host.remove();return;}
     // Modal dialogs sit in the browser's top layer, above elements on the page.
     // Mount inside the active dialog so the controls stay visible and interactive.
     let node=field, dialog=null;
@@ -88,6 +99,7 @@
     observer.observe(bar);
     place();
   }
+  // Inside an open shadow root, the document selection does not see the editor's text.
   const selectionFor=el=>el.getRootNode().getSelection?.() || el.ownerDocument.getSelection();
   function capture(el){
     if(standard(el)){
@@ -126,14 +138,26 @@
   const plain=text=>text.replace(/\u00a0/g,' ');
   // Replaces what this session has typed so far (or the original selection) with text.
   // Returns false, leaving the field alone, if someone else has changed it.
-  function write(s,text){
+  // Editors such as Lexical read selection changes and apply edits a moment later.
+  const settle=()=>new Promise(resolve=>setTimeout(resolve,30));
+  function sameSelection(sel,range){
+    if(!sel?.rangeCount) return false;
+    const actual=sel.getRangeAt(0);
+    return actual.startContainer===range.startContainer && actual.startOffset===range.startOffset &&
+      actual.endContainer===range.endContainer && actual.endOffset===range.endOffset;
+  }
+  async function write(s,text,undo=false){
+    const valid=()=>session===s && (!s.discarding||undo) && enabled &&
+      !document.hidden && document.hasFocus() && focused()===s.el;
+    if(!valid()) return false;
     const el=s.el, mark=s.mark, first=s.written===null;
-    if(!eligible(el)||focused()!==el||document.hidden||!document.hasFocus()) return false;
+    // Pauses add line breaks. Only a textarea can take them as plain text.
+    if(!(el instanceof HTMLTextAreaElement)) text=text.replace(/\s*\n\s*/g,' ');
     if(standard(el)){
       const wrap=middle=>mark.value.slice(0,mark.a)+middle+mark.value.slice(mark.b);
       const current=first?mark.value:wrap(s.written), value=wrap(text);
       const end=first?mark.b:mark.a+s.written.length;
-      if(el.value!==current) return false;
+      if(el.value!==current || el.selectionStart!==(first?mark.a:end) || el.selectionEnd!==end) return false;
       if(el.maxLength>=0 && value.length>el.maxLength) return false;
       el.setSelectionRange(mark.a,end);
       // Native replacement retains browser undo on supported inputs.
@@ -149,9 +173,24 @@
       const range=first?mark.range:textRange(el,mark.start,mark.start+s.written.length);
       if(!range||!el.contains(range.commonAncestorContainer)) return false;
       const sel=selectionFor(el);
+      if(first){
+        if(sel.rangeCount && !sameSelection(sel,range)) return false;
+      }else{
+        const caret=range.cloneRange();
+        caret.collapse(false);
+        if(!sameSelection(sel,caret) && !(undo && sameSelection(sel,range))) return false;
+      }
+      // The browser's selection range is live. Snapshot its endpoints separately.
+      const expected={startContainer:range.startContainer,startOffset:range.startOffset,
+        endContainer:range.endContainer,endOffset:range.endOffset};
       sel.removeAllRanges();
       sel.addRange(range);
+      await settle();
+      if(!valid() || plain(el.textContent)!==plain(current) ||
+         !el.contains(expected.startContainer) || !el.contains(expected.endContainer) ||
+         !sameSelection(selectionFor(el),expected)) return false;
       if(!(text?document.execCommand('insertText',false,text):document.execCommand('delete'))) return false;
+      await settle();
       if(plain(el.textContent)!==plain(mark.head+text+mark.tail)) return false;
     }
     s.written=text;
@@ -189,20 +228,35 @@
     }
     close();
   }
+  // Writes are asynchronous, so run them one at a time.
+  function enqueue(s,task){
+    s.queue=s.queue.then(task).catch(()=>{s.live=false;});
+  }
   // Esc undoes the dictated text. Other interruptions keep it.
   function discard(){
-    if(session&&session.written!==null){
-      try{write(session,session.mark.selected);}catch{}
-    }
-    abort();
+    const s=session;
+    if(!s) return close();
+    if(s.discarding) return;
+    s.discarding=true;
+    send('cancel',s).catch(()=>{});
+    enqueue(s,async()=>{
+      try{
+        if(s.written!==null) await write(s,s.mark.selected,true);
+      }finally{
+        if(session===s) close();
+      }
+    });
   }
   async function begin(){
     if(!enabled||session||!bar.hidden||document.hidden) return;
     refresh();
     if(!field) return;
     const mark=capture(field);
-    if(!mark) return message('Place the cursor in the editor first.');
-    const s=session={el:field,mark,written:null,live:true,
+    if(!mark){
+      console.debug('nAvanIt: SELECTION_UNAVAILABLE');
+      return message('Place the cursor in the editor first.');
+    }
+    const s=session={el:field,mark,written:null,live:true,queue:Promise.resolve(),
       id:crypto.getRandomValues(new Uint32Array(4)).join('-'),seen:Date.now()};
     mic.hidden=true;
     bar.hidden=false;
@@ -244,6 +298,11 @@
   }
   chrome.runtime.onMessage.addListener((m,_,reply)=>{
     if(m.kind==='toggle'){
+      // Every frame gets the shortcut; only the recording or focused one acts.
+      if(!session){
+        const el=activeElement();
+        if(!document.hasFocus()||el instanceof HTMLIFrameElement||el instanceof HTMLFrameElement) return;
+      }
       if(session) finish(); else begin();
       reply({ok:true});return;
     }
@@ -254,7 +313,7 @@
       }
       reply({alive:true});return;
     }
-    if(!session||m.id!==session.id){reply({alive:false});return;}
+    if(!session||session.discarding||m.id!==session.id){reply({alive:false});return;}
     if(m.kind==='permission-pending'){
       permissionResume={id:session.id,el:session.el,mark:session.mark,granted:false};
       reply({alive:true});return;
@@ -265,43 +324,42 @@
       case 'listening': session.started=Date.now();stop.disabled=false;status.textContent='Listening 0:00';break;
       case 'preview': {
         const s=session;
-        if(s.live){try{s.live=write(s,m.text);}catch{s.live=false;}}
-        // The separate preview appears only if the field cannot be typed into.
-        if(!s.live){preview.textContent=m.text;preview.scrollTop=preview.scrollHeight;}
-        place();
+        s.latest=m.text;
+        enqueue(s,async()=>{
+          // Skip text that a newer preview has already replaced.
+          if(session!==s||s.discarding||s.latest!==m.text) return;
+          if(s.live){
+            s.live=await write(s,m.text).catch(()=>false);
+            if(!s.live) console.debug('nAvanIt: PREVIEW_MODE_ACTIVATED');
+          }
+          // The separate preview appears only if the field cannot be typed into.
+          if(!s.live&&session===s){preview.textContent=m.text;preview.scrollTop=preview.scrollHeight;}
+          place();
+        });
         break;
       }
       case 'meter': bars.forEach((b,i)=>b.style.height=(4+[10,16,22,14,9][i]*m.level)+'px');break;
-      case 'finishing': session.finishing=true;stop.disabled=true;status.textContent='Finishing…';break;
+      case 'finishing':
+        session.finishing=true;
+        stop.disabled=true;
+        status.textContent=m.lag?'Recognition fell behind. Finishing captured audio…':'Finishing…';
+        break;
       case 'auto-stop': finish();break;
       case 'cancelled': close();break;
       case 'error': message(m.text);break;
       case 'final': {
         const s=session;
-        if(!m.text.trim()) return s.written===null?message('No speech detected.'):close();
-        let ok=false;
-        if(s.live){try{ok=write(s,m.text);}catch{}}
-        if(ok) close(); else message('Copy your dictation',m.text);
+        enqueue(s,async()=>{
+          if(session!==s||s.discarding) return;
+          if(!m.text.trim()) return s.written===null?message('No speech detected.'):close();
+          const ok=s.live && await write(s,m.text).catch(()=>false);
+          if(session!==s||s.discarding) return;
+          if(ok) close(); else message(s.written===null?'Copy your dictation':'Copy all (some is already typed)',m.text);
+        });
         break;
       }
     }
   });
-  for(const [button,fn] of [[mic,begin],[stop,finish]]){
-    button.onmousedown=e=>e.preventDefault();
-    button.onclick=e=>{if(e.isTrusted) fn();};
-  }
-  document.addEventListener('selectionchange',()=>{
-    if(session) return;
-    const el=focused(), sel=el && selectionFor(el);
-    if(el && !standard(el) && sel?.rangeCount && el.contains(sel.getRangeAt(0).commonAncestorContainer))
-      savedSelection={el,value:el.textContent,range:sel.getRangeAt(0).cloneRange()};
-  });
-  document.addEventListener('focusin',()=>{if(!session) {refresh();requestAnimationFrame(refresh);}},true);
-  document.addEventListener('pointerup',()=>{if(!session) requestAnimationFrame(refresh);},true);
-  document.addEventListener('focusout',()=>setTimeout(refresh,0),true);
-  document.addEventListener('keydown',e=>{
-    if(e.isTrusted && e.key==='Escape'&&!bar.hidden){e.preventDefault();e.stopPropagation();discard();}
-  },true);
   function resumeAfterPermission(){
     const pending=permissionResume;
     if(!pending?.granted || document.hidden || !document.hasFocus()) return;
@@ -320,12 +378,62 @@
     if(session) close();
     begin();
   }
-  window.addEventListener('focus',resumeAfterPermission);
-  window.addEventListener('blur',()=>{if(session) abort();});
-  document.addEventListener('visibilitychange',()=>{if(document.hidden) abort();});
-  window.addEventListener('pagehide',abort);
-  window.addEventListener('resize',layout);
-  document.addEventListener('scroll',layout,true);
+  const listeners=[
+    [document,'selectionchange',()=>{
+    if(session) return;
+    const el=focused(), sel=el && selectionFor(el);
+    if(el && !standard(el) && sel?.rangeCount && el.contains(sel.getRangeAt(0).commonAncestorContainer))
+      savedSelection={el,value:el.textContent,range:sel.getRangeAt(0).cloneRange()};
+  },false],
+    [document,'focusin',()=>{if(!session) {refresh();requestAnimationFrame(refresh);}},true],
+    [document,'pointerup',()=>{if(!session) requestAnimationFrame(refresh);},true],
+    [document,'focusout',()=>setTimeout(refresh,0),true],
+    [document,'keyup',()=>{if(!session) setTimeout(refresh,0);},true],
+    [document,'keydown',e=>{
+    if(e.isTrusted && e.key==='Escape'&&!bar.hidden){e.preventDefault();e.stopPropagation();discard();}
+  },true],
+    [window,'focus',()=>{
+      if(inFrame) refresh();
+      resumeAfterPermission();
+    },false],
+    [window,'blur',()=>{if(session) abort();else if(inFrame) refresh();},false],
+    [document,'visibilitychange',()=>{if(document.hidden) abort();},false],
+    [window,'pagehide',abort,false],
+    [window,'resize',layout,false],
+    [document,'scroll',layout,true]
+  ];
+  // Adding the same function twice does nothing, so this is safe to repeat.
+  function listen(){
+    for(const [target,type,fn,capture] of listeners) target.addEventListener(type,fn,capture);
+    for(const [button,fn] of [[mic,begin],[stop,finish]]){
+      button.onmousedown=e=>e.preventDefault();
+      button.onclick=e=>{if(e.isTrusted) fn();};
+    }
+  }
+  listen();
+  // Editors such as TinyMCE rewrite their iframe, which silently removes all listeners.
+  if(inFrame){
+    // TinyMCE can install or enable its body after the frame has gained focus.
+    // Watch the document structure and editability, never the user's typing.
+    let pageRoot,body;
+    const structure=new MutationObserver(syncEditor);
+    function syncEditor(){
+      if(pageRoot!==document.documentElement || body!==document.body){
+        pageRoot=document.documentElement;
+        body=document.body;
+        structure.disconnect();
+        structure.observe(document,{childList:true});
+        if(pageRoot) structure.observe(pageRoot,{childList:true});
+        if(body) structure.observe(body,{attributes:true,attributeFilter:['contenteditable']});
+        listen();
+        savedSelection=permissionResume=null;
+        if(session || !bar.hidden) abort();
+      }
+      if(session && !eligible(session.el)) abort();
+      refresh();
+    }
+    syncEditor();
+  }
   chrome.storage.local.get({enabled:true}).then(p=>{enabled=p.enabled;refresh();});
   chrome.storage.onChanged.addListener((changes,area)=>{
     if(area==='local' && changes.enabled){

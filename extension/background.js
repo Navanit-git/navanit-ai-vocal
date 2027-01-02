@@ -1,6 +1,6 @@
 chrome.commands.onCommand.addListener(async (cmd, tab) => {
   if (cmd === 'dictate' && tab?.id) {
-    try { await chrome.tabs.sendMessage(tab.id, {kind:'toggle'}, {frameId:0}); }
+    try { await chrome.tabs.sendMessage(tab.id, {kind:'toggle'}); }
     catch { /* Restricted page */ }
   }
 });
@@ -27,7 +27,8 @@ async function route(m,sender) {
     catch {return {alive:false};}
   }
   if (!sender.tab || !sender.documentId ||
-      !/^https?:/.test(sender.url) ||
+      // origin, not url: blank editor frames have an about: URL but a web origin.
+      !/^https?:/.test(sender.origin||'') ||
       !['start','stop','cancel'].includes(m.kind)) return;
   const owner = {tab:sender.tab.id,doc:sender.documentId,id:m.id};
   if (m.kind === 'start') {

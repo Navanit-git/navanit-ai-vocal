@@ -6,7 +6,8 @@ class TinyASRWorkerClient {
         this.sessionId = null;
         this.sequence = 0;
         this.processedChunks = 0;
-        this.maxPendingChunks = 100;
+        // 1,024 samples per frame at 16 kHz. Bound queued speech to 12 seconds.
+        this.maxPendingChunks = Math.floor(12 * 16000 / 1024);
         this.pending = new Map();
         this.initPromise = null;
         this.onStatus = null;

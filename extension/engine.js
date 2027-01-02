@@ -1,6 +1,16 @@
 // The offscreen context owns a single recording and a reusable local worker.
 let active, worker, idle;
 const current = s => active === s;
+// Diagnostic logs never include audio or transcript text.
+const seconds = s => s.since ? ((performance.now()-s.since)/1000).toFixed(1)+'s' : 'not started';
+async function micReport(label) {
+  try {
+    const permission=await navigator.permissions.query({name:'microphone'});
+    const inputs=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='audioinput');
+    console.warn('nAvanIt:',label,'| permission:',permission.state,'| microphones found:',inputs.length);
+  } catch(e) { console.warn('nAvanIt: could not check microphone',e.name); }
+}
+navigator.mediaDevices.addEventListener('devicechange',()=>micReport('audio devices changed'));
 function release(s) {
   clearTimeout(s.deadline);
   clearInterval(s.pulse);
@@ -28,12 +38,13 @@ function notify(s,event) {
     .then(r=>{ if (!r?.alive) retire(s,true); })
     .catch(()=>retire(s,true));
 }
-function fail(s,error) {
+function fail(s,error,text) {
   if(!current(s)) return;
-  console.warn('Dictation stopped',error.name,error.message);
+  console.warn('Dictation stopped',error.name,error.message,'| after',seconds(s),
+    '| audio context:',s.audio?.context?.state??'none','| pending chunks:',worker?.getPendingChunks()??0);
   const denied=['NotAllowedError','SecurityError'].includes(error.name);
-  notify(s,{kind:'error',text:denied?'Allow the microphone in the extension settings, then try again.':
-    error.name==='NotFoundError'?'No microphone found.':'Dictation stopped. Check your microphone and try again.'});
+  notify(s,{kind:'error',text:text??(denied?'Allow the microphone in the extension settings, then try again.':
+    error.name==='NotFoundError'?'No microphone found.':'Dictation stopped. Check your microphone and try again.')});
   retire(s,true);
 }
 async function start(s) {
@@ -41,6 +52,13 @@ async function start(s) {
     clearTimeout(idle);
     worker ??= new TinyASRWorkerClient();
     worker.onError=e=>fail(s,e);
+    let reported=0;
+    worker.onMetrics=metrics=>{
+      if(performance.now()-reported<5000) return;
+      reported=performance.now();
+      console.log('nAvanIt: speed (above 1 is slower than speech):',metrics.realTimeFactor.toFixed(2),
+        '| waiting chunks:',metrics.pendingChunks);
+    };
     worker.onTranscript=r=>{
       if (r.text.trim() && r.text!==s.text) {
         s.text=r.text;
@@ -58,7 +76,19 @@ async function start(s) {
     });
     if(!current(s)) return void stream.getTracks().forEach(t=>t.stop());
     s.stream=stream;
-    stream.getAudioTracks()[0].onended=()=>fail(s,Error('Microphone disconnected'));
+    const track=stream.getAudioTracks()[0];
+    s.since=performance.now();
+    console.log('nAvanIt: microphone opened:',track.label,'| muted:',track.muted);
+    track.onmute=()=>console.warn('nAvanIt: microphone muted after',seconds(s));
+    track.onunmute=()=>console.warn('nAvanIt: microphone unmuted after',seconds(s));
+    track.onended=async()=>{
+      micReport('microphone track ended after '+seconds(s));
+      // A temporary grant that expires ends the track; say so instead of blaming the device.
+      const state=await navigator.permissions.query({name:'microphone'}).then(p=>p.state,()=>'unknown');
+      const expired=state==='prompt'||state==='denied';
+      fail(s,Error('Microphone disconnected'),expired?
+        'Microphone permission ended. Click the mic and choose “Allow while visiting the site”.':undefined);
+    };
     s.audio=new AudioEngine();
     s.audio.onChunk=pcm=>processAudio(s,pcm);
     s.audio.onError=e=>fail(s,e);
@@ -76,13 +106,17 @@ async function start(s) {
   } catch(e) {fail(s,e);}
 }
 function processAudio(s,pcm) {
-  if(!current(s)||!s.ready||s.ending||!pcm.length) return;
+  if(!current(s)||!s.ready||s.stopping||!pcm.length) return;
   // push() transfers (empties) the buffer, so measure the level first.
   let energy=0;
   for(const x of pcm) energy+=x*x;
   const rms=Math.sqrt(energy/pcm.length);
   worker.push(pcm);
   if(!current(s)) return;
+  // Stop capture at the limit. The worker drains queued audio before finalizing.
+  if(worker.getPendingChunks()>=worker.maxPendingChunks){
+    return finish(s,true);
+  }
   if(rms>0.02) s.last=performance.now();
   notify(s,{kind:'meter',level:Math.min(1,rms*10)});
   if(s.auto&&s.text&&performance.now()-s.last>2600&&worker.getPendingChunks()<4&&!s.autoStopRequested){
@@ -90,16 +124,16 @@ function processAudio(s,pcm) {
     notify(s,{kind:'auto-stop'});
   }
 }
-async function finish(s) {
+async function finish(s,lag=false) {
   if(!current(s)||s.stopping||!s.ready) return;
   s.stopping=true;
   clearTimeout(s.deadline);
-  notify(s,{kind:'finishing'});
+  notify(s,{kind:'finishing',lag});
   try {
     await closeMic(s);
     if(!current(s)) return;
-    s.ending=true;
     const result=await worker.stop();
+    console.log('nAvanIt: recording finished after',seconds(s));
     notify(s,{kind:'final',text:result.text});
     retire(s);
   } catch(e) {fail(s,e);}
